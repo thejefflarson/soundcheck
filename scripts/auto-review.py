@@ -100,6 +100,15 @@ CODE_EXT = {
     ".sh", ".bash", ".zsh", ".fish", ".ps1",
 }
 
+# The diff goes to `claude -p` on stdin: as an argument it hits the OS
+# ARG_MAX limit (~1 MB on macOS) and fails with E2BIG. Triage needs only a
+# sample, so the input is capped too.
+TRIAGE_MAX_CHARS = 200_000
+# A Stop-hook review of more files than this is an untracked toolchain or
+# cache directory, not a change worth a security pass; the review action
+# also takes the file list on its command line.
+MAX_REVIEW_FILES = 200
+
 TRIAGE_INSTRUCTION = (
     "Below is a git diff of recent code edits. Reply with exactly one "
     "word: YES if the diff contains code that could plausibly introduce "
@@ -399,8 +408,8 @@ def _triage(content: str) -> tuple[bool, str]:
     """
     try:
         r = subprocess.run(
-            ["claude", "-p", "--model", "haiku",
-             f"{TRIAGE_INSTRUCTION}\n\n{content}"],
+            ["claude", "-p", "--model", "haiku", TRIAGE_INSTRUCTION],
+            input=content[:TRIAGE_MAX_CHARS],
             capture_output=True,
             text=True,
         )
@@ -549,6 +558,11 @@ def _review_one_repo_locked(repo_root: Path, repo_key: str, repo_short: str,
     if not files or not content.strip():
         _log("skip_no_files", session=sid_short, repo=repo_short,
              touched=len(scope))
+        return 0, ""
+
+    if len(files) > MAX_REVIEW_FILES:
+        _log("skip_too_many_files", session=sid_short, repo=repo_short,
+             files=len(files))
         return 0, ""
 
     if _is_trivial_diff(content):

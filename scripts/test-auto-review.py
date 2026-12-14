@@ -13,6 +13,8 @@ Cases:
 - Benign code change                  → exit 0 silent (triage NO)
 - Risky code change (subprocess + shell=True from user input)
                                        → exit 2 (triage YES)
+- Risky change beside a 2 MB file     → exit 2 (diff goes on stdin)
+- 250 untracked code files            → exit 0 silent (too many files)
 
 Total wall-clock: ~10-15s, ~$0.005 per run on haiku.
 
@@ -63,6 +65,20 @@ def run():
     cmd = request.args.get("cmd", "")
     return subprocess.check_output(cmd, shell=True)
 """
+
+
+def _risky_beside_large_file(repo: Path) -> None:
+    # Past macOS's ~1 MB ARG_MAX: the triage call must not pass the diff as
+    # a command-line argument.
+    (repo / "a_app.py").write_text(RISKY_PY)
+    (repo / "z_big.py").write_text(BENIGN_PY * 40_000)
+
+
+def _many_untracked_files(repo: Path) -> None:
+    vendor = repo / "vendor"
+    vendor.mkdir()
+    for i in range(250):
+        (vendor / f"m{i}.py").write_text(RISKY_PY)
 
 
 def _git(repo: Path, *args: str) -> tuple[int, str, str]:
@@ -142,6 +158,16 @@ def main() -> int:
             "risky code change",
             2,
             lambda r: (r / "app.py").write_text(RISKY_PY),
+        ),
+        (
+            "risky change beside a 2 MB file",
+            2,
+            _risky_beside_large_file,
+        ),
+        (
+            "too many untracked code files",
+            0,
+            _many_untracked_files,
         ),
     ]
 
