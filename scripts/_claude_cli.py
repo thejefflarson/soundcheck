@@ -56,6 +56,23 @@ def parse_tagged_json(response: str, tag: str) -> list[dict]:
     return result if isinstance(result, list) else []
 
 
+# Places outside the reviewed repo where a prompt-injected reviewer could
+# read a secret: process environments (the API key sits in
+# /proc/self/environ) and credential stores. `claude -p` honours Read(...)
+# deny rules for Grep too, while path-scoped allow rules do not confine
+# reads, so this is a deny list. A repo's own .env stays readable, because
+# reviewing it for hardcoded secrets is part of the job.
+SECRET_READ_DENY = ",".join(
+    f"Read({p})"
+    for p in (
+        "//proc/**", "//sys/**", "//dev/**", "//etc/**", "//var/run/**",
+        "~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/**",
+        "~/.docker/**", "~/.kube/**", "~/.netrc", "~/.npmrc", "~/.pypirc",
+        "~/.git-credentials", "~/.claude.json", "~/.claude/.credentials.json",
+    )
+)
+
+
 class ClaudeCLIError(RuntimeError):
     """Raised when `claude -p` exits non-zero or the call is refused."""
 
@@ -115,6 +132,8 @@ def run_claude(
         cmd.extend(["--tools", ""])
     elif allowed_tools is not None:
         cmd.extend(["--allowed-tools", allowed_tools])
+    if not disable_tools:
+        cmd.extend(["--disallowed-tools", SECRET_READ_DENY])
     if max_budget_usd > 0:
         cmd.extend(["--max-budget-usd", str(max_budget_usd)])
     if plugin_dir is not None:
