@@ -47,8 +47,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _claude_cli import ClaudeCLIError, run_claude  # noqa: E402
 
 # git's hardcoded empty-tree SHA. Fallback baseline when the repo has no
 # commits yet (rare but possible when Claude is bootstrapping a new project).
@@ -105,6 +109,7 @@ CODE_EXT = {
 # sample, so the input is capped too.
 TRIAGE_MAX_CHARS = 200_000
 TRIAGE_TIMEOUT_SEC = 600
+TRIAGE_BUDGET_USD = 0.25
 # A Stop-hook review of more files than this is an untracked toolchain or
 # cache directory, not a change worth a security pass; the review action
 # also takes the file list on its command line.
@@ -440,27 +445,30 @@ def _triage(content: str) -> tuple[bool, str]:
     hook runs detached via asyncRewake, so a slow triage doesn't block the
     user, but a hung one must not leave a process behind for hours.
     """
+    if os.environ.get("SOUNDCHECK_DISABLE") == "1":
+        return False, "SOUNDCHECK_DISABLE=1"
     try:
-        r = subprocess.run(
-            ["claude", "-p", "--model", "haiku",
-             "--system-prompt", f"{TRIAGE_INSTRUCTION}\n\n{TRIAGE_DATA_NOTE}"],
-            input=content[:TRIAGE_MAX_CHARS],
-            capture_output=True,
-            text=True,
+        out = run_claude(
+            content[:TRIAGE_MAX_CHARS],
+            f"{TRIAGE_INSTRUCTION}\n\n{TRIAGE_DATA_NOTE}",
+            model="haiku",
+            # A neutral directory, so the project's CLAUDE.md, memory and
+            # hooks don't reach the classifier: with them it has answered
+            # about the session ("I didn't edit ...") instead of YES or NO.
+            cwd=Path(tempfile.gettempdir()),
+            disable_tools=True,
+            max_budget_usd=TRIAGE_BUDGET_USD,
             timeout=TRIAGE_TIMEOUT_SEC,
         )
     except FileNotFoundError:
         return True, "claude CLI not on PATH"
-    except subprocess.TimeoutExpired:
-        return True, f"timed out after {TRIAGE_TIMEOUT_SEC}s"
-    if r.returncode != 0:
-        tail = (r.stderr or r.stdout or "").strip()[-200:]
-        return True, f"rc={r.returncode}: {tail!r}"
-    if not r.stdout:
+    except ClaudeCLIError as exc:
+        return True, str(exc)[-200:]
+    if not out.strip():
         return True, "empty stdout"
     # Only an exact NO skips the review; anything else, including output a
     # diff steered with embedded directives, falls through to the full pass.
-    first = r.stdout.strip().splitlines()[0].strip().upper() if r.stdout.strip() else ""
+    first = out.strip().splitlines()[0].strip().upper()
     word = first.rstrip(".")
     if word not in ("YES", "NO"):
         return True, f"unclear: {first[:80]!r}"

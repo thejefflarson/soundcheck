@@ -259,6 +259,18 @@ def build_pr_body(findings: list[dict], display: str | None = None) -> str:
 # Main
 # ---------------------------------------------------------------------------
 
+def _inside_repo_file(repo_dir: Path, f: str) -> bool:
+    """True for a regular file that is not a symlink and resolves inside
+    ``repo_dir``. A committed symlink could otherwise point the reviewer,
+    which has Read, at a file outside the repo."""
+    p = repo_dir / f
+    try:
+        return (p.is_file() and not p.is_symlink()
+                and p.resolve().is_relative_to(repo_dir.resolve()))
+    except OSError:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run a Soundcheck security review"
@@ -368,7 +380,7 @@ def main() -> int:
         # passing files it gathered, including untracked entries that
         # git diff would miss). Filter out paths that don't exist on disk.
         for f in args.files:
-            if (repo_dir / f).is_file():
+            if _inside_repo_file(repo_dir, f):
                 changed.append(f)
         if not changed:
             print("No files to review.")
@@ -398,6 +410,7 @@ def main() -> int:
                   f"{exc}. Failing closed (exit 2) — the review did not run.",
                   file=sys.stderr)
             return 2
+        changed = [f for f in changed if _inside_repo_file(repo_dir, f)]
         if not changed:
             print("No changed files. Nothing to review.")
             return 0
