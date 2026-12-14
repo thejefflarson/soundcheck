@@ -335,7 +335,7 @@ def main() -> int:
         skill_path = FULL_SKILL
     if not skill_path.exists():
         print(f"ERROR: skill not found: {skill_path}", file=sys.stderr)
-        return 1
+        return 2
 
     # Warn if the skill resolves inside the repo being reviewed — a
     # malicious PR could rewrite SKILL.md to override the system prompt.

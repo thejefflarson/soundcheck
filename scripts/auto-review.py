@@ -104,6 +104,7 @@ CODE_EXT = {
 # ARG_MAX limit (~1 MB on macOS) and fails with E2BIG. Triage needs only a
 # sample, so the input is capped too.
 TRIAGE_MAX_CHARS = 200_000
+TRIAGE_TIMEOUT_SEC = 600
 # A Stop-hook review of more files than this is an untracked toolchain or
 # cache directory, not a change worth a security pass; the review action
 # also takes the file list on its command line.
@@ -286,34 +287,51 @@ def _consume_touched_paths(session_id: str | None) -> list[str]:
     return [p for p in paths if isinstance(p, str) and p]
 
 
-# Stripping every per-language comment exactly is overkill for a triage
-# pre-filter. We just want to recognize "the diff is *only* trivia, no
-# real code." So we strip the common single-line comment forms and any
-# /* */ or <!-- --> block, then check whether anything non-whitespace
-# remains. False negatives (we miss a comment form) just cost the LLM
-# call we would have made anyway.
+# Stripping every comment exactly is overkill for a triage pre-filter; we
+# only want to recognize "these files are *only* trivia, no real code." Each
+# file is read with its own language's line-comment markers, because a
+# marker that is a comment in one language is code in another (`'` opens a
+# Python string, `--` decrements in C). A missed comment form only costs
+# the triage call we would have made anyway.
 _COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/|<!--.*?-->", re.DOTALL)
-_COMMENT_LINE_RE = re.compile(
-    r"^\s*(#|//|--|;{1,2}|%{1,2}|'{1,3})"
-)
+_HASH = ("#",)
+_SLASH = ("//",)
+_LINE_COMMENTS: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys((".py", ".rb", ".sh", ".bash", ".zsh", ".fish", ".ps1",
+                     ".yml", ".yaml", ".toml", ".env"), _HASH),
+    **dict.fromkeys((".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".go",
+                     ".rs", ".java", ".kt", ".kts", ".scala", ".cs",
+                     ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx",
+                     ".h", ".hh", ".hpp", ".vue", ".svelte"), _SLASH),
+    ".php": ("//", "#"),
+}
+_BLOCK_COMMENT_EXT = {
+    ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java",
+    ".kt", ".kts", ".scala", ".cs", ".swift", ".m", ".mm", ".c", ".cc",
+    ".cpp", ".cxx", ".h", ".hh", ".hpp", ".php", ".html", ".vue", ".svelte",
+    ".ejs", ".hbs", ".erb",
+}
 
 
-def _is_trivial_diff(content: str) -> bool:
-    """True if the gathered content is only whitespace + comments.
+def _is_trivial_file(text: str, suffix: str) -> bool:
+    """True if ``text`` is only whitespace and comments of its language."""
+    if suffix in _BLOCK_COMMENT_EXT:
+        text = _COMMENT_BLOCK_RE.sub("", text)
+    markers = _LINE_COMMENTS.get(suffix, ())
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s and not s.startswith(markers):
+            return False
+    return True
+
+
+def _is_trivial_diff(texts: dict[str, str]) -> bool:
+    """True if every gathered file is only whitespace and comments.
 
     Cheap pre-stage filter so we don't burn a haiku triage on a turn
     that only reformatted code or added a docstring.
     """
-    if not content.strip():
-        return True
-    stripped = _COMMENT_BLOCK_RE.sub("", content)
-    for ln in stripped.splitlines():
-        if not ln.strip():
-            continue
-        if _COMMENT_LINE_RE.match(ln):
-            continue
-        return False
-    return True
+    return all(_is_trivial_file(t, Path(f).suffix) for f, t in texts.items())
 
 
 def _gc_old_session_state() -> None:
@@ -363,15 +381,15 @@ def _baseline_sha(session_id: str | None, repo_root: Path, repo_key: str) -> str
 
 
 def _gather(repo_root: Path, baseline: str | None, scope: list[str] | None = None
-            ) -> tuple[list[str], list[str], str]:
-    """Return (all_code_files, untracked_code_files, content_for_triage).
+            ) -> tuple[list[str], list[str], dict[str, str]]:
+    """Return (all_code_files, untracked_code_files, text_by_file).
 
     Operates against ``repo_root`` (the repo containing the touched files,
     which may differ from ``PROJECT_DIR`` in multi-repo refactors).
     """
     rc, _ = _git("rev-parse", "--git-dir", cwd=repo_root)
     if rc != 0:
-        return [], [], ""
+        return [], [], {}
 
     base = baseline or "HEAD"
     rc, mod = _git("diff", "--name-only", "--diff-filter=ACMR", base, cwd=repo_root)
@@ -391,27 +409,36 @@ def _gather(repo_root: Path, baseline: str | None, scope: list[str] | None = Non
         files = [f for f in files if f in scope_set]
         untracked = [f for f in untracked if f in scope_set]
     if not files:
-        return [], [], ""
+        return [], [], {}
 
-    chunks: list[str] = []
+    # A symlink, or a path that resolves outside the repo, could pull a file
+    # such as an SSH key into the LLM calls, so neither is read or reviewed.
+    root = repo_root.resolve()
+    texts: dict[str, str] = {}
     for f in files:
+        p = repo_root / f
         try:
-            chunks.append((repo_root / f).read_text(errors="replace"))
+            if p.is_symlink() or not p.resolve().is_relative_to(root):
+                continue
+            texts[f] = p.read_text(errors="replace")
         except OSError:
             pass
+    untracked = [f for f in untracked if f in texts]
 
-    return files, untracked, "\n".join(chunks)
+    return list(texts), untracked, texts
 
 
 def _triage(content: str) -> tuple[bool, str]:
     """One-shot haiku call: does this diff plausibly need a security review?
 
-    Returns ``(answered_yes, diag)`` where ``diag`` summarizes any failure
-    (rc, stderr tail) for the observability log. Empty diag on success.
+    Returns ``(needs_review, diag)``. Only a clean NO answers False: a
+    failed call or an unclear reply needs the full review, and ``diag``
+    then says why, for the observability log. Empty diag on a clear answer.
 
-    No timeout — claude -p latency on a fully-loaded session can run into
-    minutes (we observed ~108s on a routine call). The hook runs detached
-    via asyncRewake, so a slow triage doesn't block the user.
+    The timeout is generous because claude -p latency on a fully-loaded
+    session can run into minutes (~108s observed on a routine call); the
+    hook runs detached via asyncRewake, so a slow triage doesn't block the
+    user, but a hung one must not leave a process behind for hours.
     """
     try:
         r = subprocess.run(
@@ -420,14 +447,17 @@ def _triage(content: str) -> tuple[bool, str]:
             input=content[:TRIAGE_MAX_CHARS],
             capture_output=True,
             text=True,
+            timeout=TRIAGE_TIMEOUT_SEC,
         )
     except FileNotFoundError:
-        return False, "claude CLI not on PATH"
+        return True, "claude CLI not on PATH"
+    except subprocess.TimeoutExpired:
+        return True, f"timed out after {TRIAGE_TIMEOUT_SEC}s"
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip()[-200:]
-        return False, f"rc={r.returncode}: {tail!r}"
+        return True, f"rc={r.returncode}: {tail!r}"
     if not r.stdout:
-        return False, "empty stdout"
+        return True, "empty stdout"
     # Only an exact NO skips the review; anything else, including output a
     # diff steered with embedded directives, falls through to the full pass.
     first = r.stdout.strip().splitlines()[0].strip().upper() if r.stdout.strip() else ""
@@ -566,8 +596,9 @@ def _review_one_repo_locked(repo_root: Path, repo_key: str, repo_short: str,
                             scope: list[str], triage_only: bool) -> tuple[int, str]:
     t_start = time.time()
     baseline = _baseline_sha(session_id, repo_root, repo_key)
-    files, untracked, content = _gather(repo_root, baseline,
-                                        scope=scope or None)
+    files, untracked, texts = _gather(repo_root, baseline,
+                                      scope=scope or None)
+    content = "\n".join(texts.values())
     if not files or not content.strip():
         _log("skip_no_files", session=sid_short, repo=repo_short,
              touched=len(scope))
@@ -578,7 +609,7 @@ def _review_one_repo_locked(repo_root: Path, repo_key: str, repo_short: str,
              files=len(files))
         return 0, ""
 
-    if _is_trivial_diff(content):
+    if _is_trivial_diff(texts):
         _log("skip_trivial", session=sid_short, repo=repo_short,
              files=len(files))
         return 0, ""
@@ -623,12 +654,18 @@ def _review_one_repo_locked(repo_root: Path, repo_key: str, repo_short: str,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out = proc.stdout or ""
-    _record_review(repo_key, state, content_hash)
 
-    if proc.returncode != 1:
-        _log("clean" if proc.returncode == 0 else "review_error",
-             session=sid_short, repo=repo_short, files=len(files),
-             pr_rc=proc.returncode,
+    # 0 is clean and 1 is findings; anything else is a crash or timeout, so
+    # the hash stays unrecorded and the next turn reviews the diff again.
+    if proc.returncode not in (0, 1):
+        _log("review_error", session=sid_short, repo=repo_short,
+             files=len(files), pr_rc=proc.returncode,
+             wall_s=round(time.time() - t_start, 1))
+        return 0, ""
+
+    _record_review(repo_key, state, content_hash)
+    if proc.returncode == 0:
+        _log("clean", session=sid_short, repo=repo_short, files=len(files),
              wall_s=round(time.time() - t_start, 1))
         return 0, ""
 
