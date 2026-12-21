@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -233,26 +233,211 @@ def _mechanical_table(findings: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_pr_body(findings: list[dict], display: str | None = None) -> str:
+def build_pr_body(
+    findings: list[dict], display: str | None = None, extra: str = "",
+) -> str:
     """Render the PR body.
 
     Prefers the reviewer's Stage 4 rendering (`display`) — it already
     includes a findings table, any attack-chain narratives, and the
     reviewer's own summary line. Only falls back to the mechanical table
     when no rendered output is available (parse failures, empty runs).
+    ``extra`` is appended before the footer (e.g. the suppressed-findings
+    section).
     """
     display = (display or "").strip()
+    tail = f"{extra}\n" if extra else ""
     if findings and display:
-        return f"{display}\n\n---\n{_FOOTER}"
+        return f"{display}\n{tail}\n---\n{_FOOTER}"
     if not findings:
         if display:
-            return f"{display}\n\n---\n{_FOOTER}"
+            return f"{display}\n{tail}\n---\n{_FOOTER}"
         return (
             "## Soundcheck Security Review\n\n"
             "No critical or high findings. ✅\n\n"
             f"{_FOOTER}"
         )
-    return f"{_mechanical_table(findings)}\n\n---\n{_FOOTER}"
+    return f"{_mechanical_table(findings)}\n{tail}\n---\n{_FOOTER}"
+
+
+# ---------------------------------------------------------------------------
+# False-positive suppression ledger
+# ---------------------------------------------------------------------------
+#
+# `.soundcheck/ignore.toml` lets a maintainer mark a finding a false positive.
+# A matched finding is still printed and recorded in the audit log — it only
+# stops counting toward the blocking exit code. Nothing is hidden; the ledger
+# decides what blocks, not what is seen.
+#
+# Trust: in diff mode the ledger is read from the BASE ref, never the PR head,
+# so a pull request cannot add an entry that silences its own finding. Adding a
+# suppression means merging a change to the base, which itself passes the gate.
+#
+# Each [[suppress]] entry needs skill, file, reason, and a future expires date;
+# an optional `match` substring narrows it within that skill+file. A malformed
+# or expired entry suppresses nothing (the finding blocks) and warns — the
+# ledger fails closed.
+
+SUPPRESSION_FILE = ".soundcheck/ignore.toml"
+_AUDIT_FINDING_KEYS = ("severity", "file", "line", "skill", "finding")
+
+
+def _load_suppression_text(repo_dir: Path, diff_base: str | None) -> str | None:
+    """Return the ledger's TOML text, or None when there is none.
+
+    In diff mode the content comes from ``git show <base>:<path>`` so the PR
+    head cannot supply it; otherwise it is read from the working tree.
+    """
+    if diff_base:
+        try:
+            r = subprocess.run(
+                ["git", "show", f"{diff_base}:{SUPPRESSION_FILE}"],
+                cwd=repo_dir, capture_output=True, text=True,
+                timeout=GIT_DIFF_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 else None
+    path = repo_dir / SUPPRESSION_FILE
+    try:
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+    except OSError:
+        return None
+
+
+def load_suppressions(repo_dir: Path, diff_base: str | None) -> list[dict]:
+    """Parse the ledger into entry dicts (empty when absent or invalid)."""
+    text = _load_suppression_text(repo_dir, diff_base)
+    if not text:
+        return []
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        print("WARNING: tomllib unavailable (Python < 3.11); ignoring the "
+              "suppression ledger — all findings block.", file=sys.stderr)
+        return []
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        print(f"WARNING: {SUPPRESSION_FILE} is not valid TOML ({exc}); "
+              "ignoring it — all findings block.", file=sys.stderr)
+        return []
+    entries = data.get("suppress", [])
+    return entries if isinstance(entries, list) else []
+
+
+def _entry_expiry(entry: dict) -> date | None:
+    """The entry's expiry as a ``date``, or None when absent/unparseable.
+
+    TOML dates parse natively; a quoted ISO string is also accepted.
+    """
+    raw = entry.get("expires")
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return date.fromisoformat(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _valid_entry(entry: dict, today: date) -> bool:
+    """A usable entry names a skill, a file, a reason, and a future expiry."""
+    if not isinstance(entry, dict):
+        return False
+    for key in ("skill", "file", "reason"):
+        if not isinstance(entry.get(key), str) or not entry[key].strip():
+            print(f"WARNING: suppression missing '{key}'; ignored: {entry!r}",
+                  file=sys.stderr)
+            return False
+    label = f"{entry.get('skill')}@{entry.get('file')}"
+    expires = _entry_expiry(entry)
+    if expires is None:
+        print(f"WARNING: suppression {label} has no valid 'expires' date; "
+              "ignored.", file=sys.stderr)
+        return False
+    if expires < today:
+        print(f"WARNING: suppression {label} expired {expires.isoformat()}; "
+              "it no longer applies.", file=sys.stderr)
+        return False
+    return True
+
+
+def _entry_matches(entry: dict, finding: dict) -> bool:
+    f_skill = str(finding.get("skill", "")).strip().casefold()
+    if f_skill != entry["skill"].strip().casefold():
+        return False
+    if str(finding.get("file", "")).strip() != entry["file"].strip():
+        return False
+    needle = entry.get("match")
+    if isinstance(needle, str) and needle.strip():
+        return needle.strip().casefold() in str(finding.get("finding", "")).casefold()
+    return True
+
+
+def apply_suppressions(
+    findings: list[dict], entries: list[dict], today: date,
+) -> tuple[list[dict], list[dict]]:
+    """Split ``findings`` into (active, suppressed), order preserved.
+
+    A suppressed finding is a copy carrying ``_suppressed_by`` (reason and
+    expiry) for the summary and the audit log.
+    """
+    valid = [e for e in entries if _valid_entry(e, today)]
+    active: list[dict] = []
+    suppressed: list[dict] = []
+    for f in findings:
+        hit = next((e for e in valid if _entry_matches(e, f)), None)
+        if hit is None:
+            active.append(f)
+            continue
+        marked = dict(f)
+        marked["_suppressed_by"] = {
+            "reason": hit["reason"].strip(),
+            "expires": _entry_expiry(hit).isoformat(),
+        }
+        suppressed.append(marked)
+    return active, suppressed
+
+
+def _suppressed_section(suppressed: list[dict]) -> str:
+    """A markdown section listing suppressed findings, or '' when none."""
+    if not suppressed:
+        return ""
+    rows = [
+        "## Suppressed (not blocking)",
+        "",
+        f"These findings matched `{SUPPRESSION_FILE}` and did not block the "
+        "gate. They stay on the record.",
+        "",
+        "| Severity | File:Line | Skill | Finding | Reason | Expires |",
+        "|---|---|---|---|---|---|",
+    ]
+    for f in suppressed:
+        line = f.get("line")
+        line_str = str(int(line)) if isinstance(line, int) else ""
+        file_ = _sanitize_cell(f.get("file", "—"))
+        ref = f"`{file_}:{line_str}`" if line_str else f"`{file_}`"
+        sb = f.get("_suppressed_by", {})
+        rows.append(
+            f"| {_sanitize_cell(f.get('severity', '—'))} | {ref} "
+            f"| `{_sanitize_cell(f.get('skill', '—'))}` "
+            f"| {_sanitize_cell(f.get('finding', '—'))} "
+            f"| {_sanitize_cell(sb.get('reason', '—'))} "
+            f"| {_sanitize_cell(sb.get('expires', '—'))} |"
+        )
+    return "\n".join(rows)
+
+
+def _audit_finding(f: dict) -> dict:
+    """Project a finding to the known fields for the audit record."""
+    rec = {k: f.get(k) for k in _AUDIT_FINDING_KEYS}
+    if "_suppressed_by" in f:
+        rec["suppressed_by"] = f["_suppressed_by"]
+    return rec
 
 
 # ---------------------------------------------------------------------------
@@ -505,8 +690,17 @@ def main() -> int:
                          skill_hash, "parse-failure", [], 0, None)
         return 2
 
-    blocking = [f for f in findings if _is_blocking_severity(f.get("severity"))]
-    print(f"Findings: {len(findings)} ({len(blocking)} blocking)")
+    today = datetime.now(timezone.utc).date()
+    suppressions = load_suppressions(repo_dir, args.diff_base)
+    active, suppressed = apply_suppressions(findings, suppressions, today)
+    for f in suppressed:
+        reason = f.get("_suppressed_by", {}).get("reason", "")
+        print(f"SUPPRESSED: {f.get('skill', '?')} @ {f.get('file', '?')} "
+              f"— {reason[:100]}")
+
+    blocking = [f for f in active if _is_blocking_severity(f.get("severity"))]
+    print(f"Findings: {len(findings)} "
+          f"({len(suppressed)} suppressed, {len(blocking)} blocking)")
 
     # Empty findings on a non-trivial diff is a classic prompt-injection
     # bypass — route it to a manual-review exit code instead of green. This
@@ -525,7 +719,7 @@ def main() -> int:
                          findings, 0, None)
         return 2
 
-    summary = build_pr_body(findings, display)
+    summary = build_pr_body(findings, display, extra=_suppressed_section(suppressed))
     output_path = _write_summary(args.output_summary, summary)
     print(f"PR summary written to {output_path}")
 
@@ -537,8 +731,10 @@ def main() -> int:
     #      findings beyond the cap.
     #   3. Charge autofix against the remaining share of the aggregate
     #      budget — no free second run.
+    # Autofix operates on active findings only — a suppressed false positive
+    # must not be "fixed".
     autofix_files: list[str] = []
-    if args.autofix and findings:
+    if args.autofix and active:
         if skill_in_repo:
             print("ERROR: --autofix refuses to run when --skill-path is "
                   "inside --repo-dir (self-edit risk). Pass a pinned "
@@ -555,7 +751,7 @@ def main() -> int:
             # Cap files touched. Sort findings by severity first so the
             # top N per-file are the high-severity ones.
             findings_by_file: dict[str, list[dict]] = {}
-            for f in sorted(findings,
+            for f in sorted(active,
                             key=lambda x: _severity_rank(x.get("severity"))):
                 path = str(f.get("file", "")).strip()
                 if not path:
@@ -565,7 +761,7 @@ def main() -> int:
             autofix_findings = [
                 f for fp in autofix_files for f in findings_by_file[fp]
             ]
-            dropped = len(findings) - len(autofix_findings)
+            dropped = len(active) - len(autofix_findings)
             if dropped:
                 print(f"NOTE: --autofix-max-files={args.autofix_max_files} "
                       f"dropped {dropped} finding(s) beyond the first "
@@ -612,7 +808,7 @@ def main() -> int:
 
     _write_audit_log(args, started_iso, run_started, skill_path,
                      skill_hash, "ok", findings, len(blocking),
-                     autofix_files)
+                     autofix_files, suppressed=suppressed)
     return 1 if blocking else 0
 
 
@@ -634,9 +830,11 @@ def _write_audit_log(
     findings: list[dict],
     critical_high_count: int,
     autofix_files: list[str] | None,
+    suppressed: list[dict] | None = None,
 ) -> None:
     if not args.audit_log:
         return
+    suppressed = suppressed or []
     by_severity: dict[str, int] = {}
     for f in findings:
         sev = str(f.get("severity", "Unknown"))
@@ -657,6 +855,8 @@ def _write_audit_log(
         "findings_total": len(findings),
         "findings_by_severity": by_severity,
         "critical_high_count": critical_high_count,
+        "findings": [_audit_finding(f) for f in findings],
+        "suppressed": [_audit_finding(f) for f in suppressed],
     }
     try:
         Path(args.audit_log).write_text(

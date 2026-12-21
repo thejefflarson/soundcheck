@@ -33,6 +33,37 @@ findings table printed to stdout — no on-disk state. A Mythos-style
 trust-anchor-confusion bug that mode 2 missed twice (Botan
 `certificate_known`) is the canonical mode 3 target.
 
+## Suppressing false positives
+
+`.soundcheck/ignore.toml` is the false-positive ledger. An entry marks a gate
+finding a known false positive: the finding still appears in the review output
+and the audit log (`findings` / `suppressed` arrays), but stops counting toward
+the blocking exit code. Nothing is hidden — the ledger decides what blocks, not
+what is seen.
+
+```toml
+[[suppress]]
+skill   = "sensitive-disclosure"       # the finding's Skill, exactly
+file    = "scripts/_claude_cli.py"      # the finding's File, exactly
+reason  = "Deny-list is the enforceable option; allow rules don't confine reads."
+expires = 2027-06-01                     # bare ISO date; after it, the finding blocks again
+match   = "self-hosted runner"           # optional: narrows within that skill+file
+```
+
+Trust boundary: in diff mode the gate reads the ledger from the **base ref**,
+not the PR head (`git show <base>:.soundcheck/ignore.toml`), so a pull request
+cannot add an entry that silences its own finding — a suppression lands only by
+merging a change to the base, which itself passes the gate. A malformed or
+expired entry suppresses nothing and prints a warning (fail closed). Keep
+entries specific and let them expire. For a recurring *class* of false positive
+(e.g. deployment-environment assumptions the diff can't show), tighten the
+`pr-review` skill instead of accumulating per-finding entries.
+
+Report one via the **False-Positive Report** issue template; a maintainer
+confirms it and adds the entry. Logic and tests: `apply_suppressions` /
+`load_suppressions` in `scripts/security-review-action.py`,
+`scripts/test-suppressions.py`.
+
 ## Threat model (for /security-review against this repo)
 
 - **Purpose:** Claude Code plugin (skills) + a PR-gate GitHub Action

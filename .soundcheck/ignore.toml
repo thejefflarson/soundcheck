@@ -1,0 +1,24 @@
+# Soundcheck false-positive suppression ledger.
+#
+# Each entry marks a gate finding a known false positive. A matched finding is
+# still printed in the review output and recorded in the audit log — it only
+# stops counting toward the blocking exit code. Nothing is hidden; this file
+# decides what blocks, not what is seen.
+#
+# The gate reads this file from the BASE ref of a pull request, never the PR
+# head, so a PR cannot add an entry that silences its own finding. Adding a
+# suppression means merging a change here, which itself goes through the gate.
+#
+# An entry needs all four fields; an optional `match` substring narrows it
+# within that skill+file. A malformed or expired entry suppresses nothing and
+# prints a warning — the ledger fails closed. Keep entries specific and let
+# them expire so the list is re-reviewed, not accumulated forever. For a
+# recurring *class* of false positive, prefer tightening the skill.
+#
+# [[suppress]]
+# skill   = "sensitive-disclosure"          # the finding's Skill, exactly
+# file    = "path/relative/to/repo.py"       # the finding's File, exactly
+# reason  = "Why this finding is wrong here."
+# expires = 2027-06-01                        # bare ISO date; after it, blocks again
+# match   = "optional finding-text substring" # omit to match every finding of
+#                                             # this skill in this file

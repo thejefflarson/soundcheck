@@ -26,6 +26,15 @@ jobs:
       - name: Run hook validator
         run: python scripts/validate-hooks.py
 
+      # Deterministic unit tests (no CLI/API). The live-model evals
+      # (test-finding-validate, test-hook-env, test-auto-review-e2e) are
+      # excluded — they call `claude -p` and belong in metered jobs.
+      - name: Run gate unit tests
+        run: |
+          python scripts/test-review-action-gate.py
+          python scripts/test-auto-review.py
+          python scripts/test-suppressions.py
+
   validate-plugin-manifest:
     name: Validate plugin manifest (claude plugin validate)
     runs-on: ubuntu-latest
