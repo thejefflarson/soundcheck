@@ -60,6 +60,14 @@ classify, **do not emit it** — that's mode 2's job. Better a clean
 miss in CI than a noisy false positive that trains developers to
 ignore the gate.
 
+The same holds for a severity that rests on where the code runs
+rather than on what the diff shows — a self-hosted CI runner, a
+credential file living outside the repo, a private-repo token with
+extra scope. A single-pass diff reviewer cannot see the deployment,
+so an environment-contingent "an attacker who can already read the
+runner's disk could reach a secret" is mode 2's call, not a blocking
+gate finding. Flag what the changed code does wrong on its face.
+
 Finish with one summary line: `N findings (M Critical/High)` or
 `No Critical or High findings.` Suggest `/security-review` for a
 deeper manual scan.
