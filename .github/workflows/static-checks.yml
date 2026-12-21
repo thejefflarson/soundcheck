@@ -26,6 +26,15 @@ jobs:
       - name: Run hook validator
         run: python scripts/validate-hooks.py
 
+      # CLI-free unit tests only. Everything that shells out to `claude -p`
+      # (test-auto-review, test-finding-validate, test-hook-env,
+      # test-auto-review-e2e) needs the CLI and metered API, so it runs in
+      # the dedicated e2e/smoke jobs, not here.
+      - name: Run gate unit tests
+        run: |
+          python scripts/test-review-action-gate.py
+          python scripts/test-suppressions.py
+
   validate-plugin-manifest:
     name: Validate plugin manifest (claude plugin validate)
     runs-on: ubuntu-latest
