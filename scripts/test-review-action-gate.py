@@ -107,6 +107,17 @@ def _test_get_changed_files(failures: list[str]) -> None:
         # Clean tree vs HEAD: a *successful* empty diff returns [], not an error.
         _check("get_changed_files(clean repo, HEAD)",
                get_changed_files(repo, "HEAD"), [], failures)
+        # Non-ASCII paths must survive. Without -z, git quotes them
+        # ("caf\303\251.py"), the on-disk filter drops them, and a PR touching
+        # only such files reviews nothing. -z delivers them unquoted.
+        unicode_name = "café.py"
+        (repo / unicode_name).write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True,
+                       capture_output=True, text=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add unicode"], cwd=repo,
+                       check=True, capture_output=True, text=True)
+        _check("get_changed_files(non-ASCII path)",
+               get_changed_files(repo, "HEAD~1"), [unicode_name], failures)
         # Well-formed ref that git can't resolve must fail closed, not return [].
         try:
             get_changed_files(repo, "deadbeefdeadbeef")

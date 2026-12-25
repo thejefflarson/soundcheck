@@ -75,7 +75,7 @@ def get_changed_files(repo_dir: Path, diff_base: str) -> list[str]:
         raise DiffError(f"invalid git ref: {diff_base!r}")
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_base],
+            ["git", "diff", "-z", "--name-only", "--diff-filter=ACMR", diff_base],
             capture_output=True, text=True, cwd=repo_dir,
             timeout=GIT_DIFF_TIMEOUT,
         )
@@ -83,7 +83,10 @@ def get_changed_files(repo_dir: Path, diff_base: str) -> list[str]:
         raise DiffError(f"git diff timed out after {GIT_DIFF_TIMEOUT}s") from exc
     if result.returncode != 0:
         raise DiffError(f"git diff failed: {result.stderr.strip()}")
-    return [f for f in result.stdout.strip().split("\n") if f]
+    # -z gives NUL-delimited, unquoted paths. Without it git quotes names with
+    # spaces or non-ASCII bytes (e.g. "caf\303\251.py"), which then fail the
+    # on-disk filter and silently vanish from the review set.
+    return [f for f in result.stdout.split("\0") if f]
 
 
 # Extensions that cannot carry a code or supply-chain vulnerability, so a
