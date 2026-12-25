@@ -34,6 +34,7 @@ jobs:
         run: |
           python scripts/test-review-action-gate.py
           python scripts/test-suppressions.py
+          python scripts/test-release-version.py
 
   validate-plugin-manifest:
     name: Validate plugin manifest (claude plugin validate)

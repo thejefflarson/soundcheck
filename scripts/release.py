@@ -7,7 +7,8 @@ Keeps the two repos in lockstep:
   2. Refresh the skill count in marketplace.json's plugins[0].description
   3. Commit, tag vX.Y.Z, push
   4. In ../soundcheck-action: bump SOUNDCHECK_SHA in action.yml to the new HEAD
-  5. Commit, tag v1.0.N (auto-incremented), move floating v1, push everything
+  5. Commit, tag the next vX.Y.Z (highest existing patch + 1), advance the
+     floating major tags (v2 and legacy v1), push everything
 
 Defaults to dry-run. Pass --push to actually perform writes/commits/pushes.
 Refuses to run unless both working trees are clean.
@@ -116,35 +117,58 @@ def count_skills() -> int:
     return sum(1 for p in SKILLS_DIR.iterdir() if p.is_dir() and (p / "SKILL.md").exists())
 
 
-def next_action_version(action_dir: Path) -> str:
-    """Find the highest v1.0.N tag in soundcheck-action and return v1.0.(N+1).
+_SEMVER_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 
-    Fetches both local-known tags and the authoritative remote tag list so
-    a stale local clone can't pick a patch number that already exists on
-    origin.
+
+def collect_semver_tags(action_dir: Path, fetch: bool = True) -> list[tuple[int, int, int]]:
+    """All vMAJOR.MINOR.PATCH tags known locally and on origin, as sortable tuples.
+
+    Fetches the authoritative remote tag list so a stale local clone can't miss a
+    version that already exists on origin. Peeled annotated-tag refs (the
+    ``^{}`` entries from ls-remote) are collapsed onto their tag name.
     """
-    try:
-        run(["git", "fetch", "--tags", "origin"], cwd=action_dir)
-    except subprocess.CalledProcessError as exc:
-        raise ReleaseError(
-            f"git fetch failed in {action_dir}: {exc.stderr or exc}"
-        ) from exc
-    local_tags = run(["git", "tag", "-l", "v1.0.*"], cwd=action_dir).splitlines()
+    if fetch:
+        try:
+            run(["git", "fetch", "--tags", "origin"], cwd=action_dir)
+        except subprocess.CalledProcessError as exc:
+            raise ReleaseError(
+                f"git fetch failed in {action_dir}: {exc.stderr or exc}"
+            ) from exc
+    local_tags = run(["git", "tag", "-l", "v*"], cwd=action_dir).splitlines()
     remote_listing = run(
-        ["git", "ls-remote", "--tags", "origin", "refs/tags/v1.0.*"],
-        cwd=action_dir,
+        ["git", "ls-remote", "--tags", "origin", "refs/tags/v*"],
+        cwd=action_dir, check=False,
     ).splitlines()
     remote_tags = [
         line.split("refs/tags/")[-1] for line in remote_listing if "refs/tags/" in line
     ]
-    patches = []
+    versions = []
     for t in list(local_tags) + list(remote_tags):
-        m = re.fullmatch(r"v1\.0\.(\d+)", t.strip())
+        t = t.strip().removesuffix("^{}")
+        m = _SEMVER_TAG.fullmatch(t)
         if m:
-            patches.append(int(m.group(1)))
-    if not patches:
-        raise ReleaseError("No v1.0.* tags found in soundcheck-action")
-    return f"v1.0.{max(patches) + 1}"
+            versions.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    return versions
+
+
+def next_action_version(action_dir: Path) -> str:
+    """Return the next action tag: highest existing vX.Y.Z (local+origin), patch + 1.
+
+    Generalized beyond the historical v1.0.N series: the action's real release
+    line is v2 (the April "thin wrapper" rewrite), but the old script only ever
+    minted v1.0.N, so v1.0.46 tags ended up sitting on v2-lineage commits while
+    v2.2.0 — lower in the log but higher in semver — stayed the max. Dependabot
+    then "upgraded" consumers from v1.0.x backward to the older v2.2.0 commit.
+
+    Bumping the patch of the current max makes every new tag strictly exceed all
+    existing ones, so the newest code is always the highest semver. That ordering
+    guarantee is the fix; it holds for whatever major the action is on.
+    """
+    versions = collect_semver_tags(action_dir)
+    if not versions:
+        raise ReleaseError("No vX.Y.Z tags found in soundcheck-action")
+    major, minor, patch = max(versions)
+    return f"v{major}.{minor}.{patch + 1}"
 
 
 def verify_remote_has_commit(repo: Path, commit: str) -> None:
@@ -155,7 +179,7 @@ def verify_remote_has_commit(repo: Path, commit: str) -> None:
     tag-move push: a concurrent force-push could in theory remove the commit
     from origin between these two operations.  Git provides no server-side
     atomic lock for this pattern without a custom hook.  The window is
-    narrow and the caller (plan_and_apply) also calls verify_v1_ancestor
+    narrow and the caller (plan_and_apply) also calls verify_floating_ancestor
     immediately before tagging, so the risk is accepted and documented.
     """
     try:
@@ -169,29 +193,29 @@ def verify_remote_has_commit(repo: Path, commit: str) -> None:
     if not any(line.strip().startswith("origin/") for line in output.splitlines()):
         raise ReleaseError(
             f"commit {commit[:8]} is not present on any origin branch — "
-            f"refusing to move the v1 tag to an unpushed SHA"
+            f"refusing to move a floating tag to an unpushed SHA"
         )
 
 
-def verify_v1_ancestor(repo: Path, new_sha: str) -> None:
-    """Refuse a non-fast-forward move of the floating v1 tag.
+def verify_floating_ancestor(repo: Path, new_sha: str, tag: str) -> None:
+    """Refuse a non-fast-forward move of a floating major tag (e.g. v1, v2).
 
-    If v1 does not exist yet this is a first-time creation and the check is
-    skipped.  Otherwise new_sha must be a descendant of the current v1 commit
-    so that all @v1 consumers stay on a linear history rather than being
+    If the tag does not exist yet this is a first-time creation and the check is
+    skipped.  Otherwise new_sha must be a descendant of the tag's current commit
+    so that all @{tag} consumers stay on a linear history rather than being
     silently redirected to a divergent or older commit.
     """
     try:
-        current_v1 = run(["git", "rev-list", "-n1", "refs/tags/v1"], cwd=repo)
+        current = run(["git", "rev-list", "-n1", f"refs/tags/{tag}"], cwd=repo)
     except subprocess.CalledProcessError:
-        return  # v1 doesn't exist yet; first-time creation is safe
+        return  # tag doesn't exist yet; first-time creation is safe
     try:
-        run(["git", "merge-base", "--is-ancestor", current_v1, new_sha], cwd=repo)
+        run(["git", "merge-base", "--is-ancestor", current, new_sha], cwd=repo)
     except subprocess.CalledProcessError:
         raise ReleaseError(
-            f"Current v1 ({current_v1[:8]}) is not an ancestor of new commit "
-            f"{new_sha[:8]}; refusing non-fast-forward move of v1. "
-            f"All @v1 consumers would be silently redirected to a different history."
+            f"Current {tag} ({current[:8]}) is not an ancestor of new commit "
+            f"{new_sha[:8]}; refusing non-fast-forward move of {tag}. "
+            f"All @{tag} consumers would be silently redirected to a different history."
         )
 
 
@@ -274,12 +298,17 @@ def plan_and_apply(args: argparse.Namespace) -> int:
 
     skill_count = count_skills()
     action_tag = next_action_version(action_dir)
+    # Advance the current major's floating tag (the advertised pin) and keep the
+    # legacy v1 tag moving so existing @v1 consumers aren't stranded; both land on
+    # the same new commit. Deduped when the major is already 1.
+    action_major = action_tag.split(".")[0]
+    floating_tags = list(dict.fromkeys([action_major, "v1"]))
 
     print(f"  soundcheck repo:      {SOUNDCHECK_DIR}")
     print(f"  soundcheck-action:    {action_dir}")
     print(f"  Skills counted:       {skill_count}")
     print(f"  New soundcheck tag:   {tag}")
-    print(f"  New action tag:       {action_tag} (+ move v1)")
+    print(f"  New action tag:       {action_tag} (+ advance {', '.join(floating_tags)})")
     print()
 
     # --- Step 1: edit soundcheck JSON files ---
@@ -348,14 +377,17 @@ def plan_and_apply(args: argparse.Namespace) -> int:
         print(f"  {cur}\n    → <new soundcheck HEAD after Step 2 push>")
 
     # --- Step 4: commit + tag + push soundcheck-action ---
-    print("\nStep 4: commit, tag, move v1, push soundcheck-action")
+    floats = ", ".join(floating_tags)
+    print(f"\nStep 4: commit, tag, advance {floats}, push soundcheck-action")
     action_commit_msg = f"Bump soundcheck pin to v{version}"
     print(f"  git add action.yml")
     print(f"  git commit -m {action_commit_msg!r}")
     print(f"  git tag -a {action_tag}")
-    print(f"  git tag -s -f v1  (signed; requires GPG key)")
+    for ftag in floating_tags:
+        print(f"  git tag -s -f {ftag}  (signed; requires GPG key)")
     print(f"  git push origin main {action_tag}")
-    print(f"  git push origin v1 --force")
+    for ftag in floating_tags:
+        print(f"  git push origin {ftag} --force")
 
     if args.push:
         run(["git", "add", "action.yml"], cwd=action_dir)
@@ -365,16 +397,18 @@ def plan_and_apply(args: argparse.Namespace) -> int:
             ["git", "tag", "-a", action_tag, "-m", action_tag, action_sha],
             cwd=action_dir,
         )
-        # Ancestor check: refuse to redirect @v1 consumers to a divergent or
-        # older commit (integrity-failures A08:2025).
-        verify_v1_ancestor(action_dir, action_sha)
-        # Signed tag provides a consumer-visible integrity signal; requires
-        # a GPG key configured in git (gpg.signingKey / user.signingKey).
-        run(["git", "tag", "-s", "-f", "v1", action_sha, "-m", "v1"], cwd=action_dir)
+        for ftag in floating_tags:
+            # Ancestor check: refuse to redirect @{ftag} consumers to a divergent
+            # or older commit (integrity-failures A08:2025).
+            verify_floating_ancestor(action_dir, action_sha, ftag)
+            # Signed tag provides a consumer-visible integrity signal; requires
+            # a GPG key configured in git (gpg.signingKey / user.signingKey).
+            run(["git", "tag", "-s", "-f", ftag, action_sha, "-m", ftag], cwd=action_dir)
         run(["git", "push", "origin", "main"], cwd=action_dir, capture=False)
         run(["git", "push", "origin", action_tag], cwd=action_dir, capture=False)
-        run(["git", "push", "origin", "v1", "--force"],
-            cwd=action_dir, capture=False)
+        for ftag in floating_tags:
+            run(["git", "push", "origin", ftag, "--force"],
+                cwd=action_dir, capture=False)
         print(f"  pushed action HEAD: {action_sha}")
 
     # --- Done ---
@@ -383,7 +417,7 @@ def plan_and_apply(args: argparse.Namespace) -> int:
         print("Re-run with --push to apply.")
     else:
         print(f"soundcheck     {tag}")
-        print(f"soundcheck-action {action_tag} (v1 → {action_tag})")
+        print(f"soundcheck-action {action_tag} ({', '.join(floating_tags)} → {action_tag})")
         print("\nCreate GitHub releases manually when ready:")
         print(f"  gh release create {tag} --repo thejefflarson/soundcheck "
               f"--title '{tag}' --notes '...'")
