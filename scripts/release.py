@@ -7,7 +7,7 @@ Keeps the two repos in lockstep:
   2. Refresh the skill count in marketplace.json's plugins[0].description
   3. Commit, tag vX.Y.Z, push
   4. In ../soundcheck-action: bump SOUNDCHECK_SHA in action.yml to the new HEAD
-  5. Commit, tag v1.0.N (auto-incremented), move floating v1, push everything
+  5. Commit, tag the patch after the highest existing tag, move floating v1, push everything
 
 Defaults to dry-run. Pass --push to actually perform writes/commits/pushes.
 Refuses to run unless both working trees are clean.
@@ -116,12 +116,30 @@ def count_skills() -> int:
     return sum(1 for p in SKILLS_DIR.iterdir() if p.is_dir() and (p / "SKILL.md").exists())
 
 
+def next_version(tags: list[str]) -> str:
+    """Return the patch after the highest vMAJOR.MINOR.PATCH among `tags`.
+
+    Consumers pin soundcheck-action by SHA and Dependabot maps that SHA to its
+    tag, then offers whichever tag sorts highest by semver. A new release must
+    therefore sort above every existing tag, whatever line it is on, or
+    Dependabot offers an older commit with a higher number as an upgrade.
+    """
+    versions = []
+    for t in tags:
+        m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+        if m:
+            versions.append(tuple(int(g) for g in m.groups()))
+    if not versions:
+        raise ReleaseError("No vMAJOR.MINOR.PATCH tags found in soundcheck-action")
+    major, minor, patch = max(versions)
+    return f"v{major}.{minor}.{patch + 1}"
+
+
 def next_action_version(action_dir: Path) -> str:
-    """Find the highest v1.0.N tag in soundcheck-action and return v1.0.(N+1).
+    """Return the next soundcheck-action tag (see next_version).
 
     Fetches both local-known tags and the authoritative remote tag list so
-    a stale local clone can't pick a patch number that already exists on
-    origin.
+    a stale local clone can't pick a version that already exists on origin.
     """
     try:
         run(["git", "fetch", "--tags", "origin"], cwd=action_dir)
@@ -129,22 +147,17 @@ def next_action_version(action_dir: Path) -> str:
         raise ReleaseError(
             f"git fetch failed in {action_dir}: {exc.stderr or exc}"
         ) from exc
-    local_tags = run(["git", "tag", "-l", "v1.0.*"], cwd=action_dir).splitlines()
+    local_tags = run(["git", "tag", "-l", "v*"], cwd=action_dir).splitlines()
     remote_listing = run(
-        ["git", "ls-remote", "--tags", "origin", "refs/tags/v1.0.*"],
+        ["git", "ls-remote", "--tags", "origin", "refs/tags/v*"],
         cwd=action_dir,
     ).splitlines()
     remote_tags = [
-        line.split("refs/tags/")[-1] for line in remote_listing if "refs/tags/" in line
+        line.split("refs/tags/")[-1].removesuffix("^{}")
+        for line in remote_listing
+        if "refs/tags/" in line
     ]
-    patches = []
-    for t in list(local_tags) + list(remote_tags):
-        m = re.fullmatch(r"v1\.0\.(\d+)", t.strip())
-        if m:
-            patches.append(int(m.group(1)))
-    if not patches:
-        raise ReleaseError("No v1.0.* tags found in soundcheck-action")
-    return f"v1.0.{max(patches) + 1}"
+    return next_version(list(local_tags) + remote_tags)
 
 
 def verify_remote_has_commit(repo: Path, commit: str) -> None:
