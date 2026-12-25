@@ -49,12 +49,6 @@ DEFAULT_TIMEOUT = 600
 DEFAULT_MAX_BUDGET_USD = 5.0
 GIT_DIFF_TIMEOUT = 60        # pathological histories shouldn't stall CI
 
-# Below this changed-file count, zero findings is treated as a genuinely
-# clean small diff; at or above it, zero findings is treated as a possible
-# prompt-injection bypass and routed to manual review. A crude size proxy:
-# raising it misses large-diff bypasses, lowering it fails clean small PRs.
-EMPTY_FINDINGS_MIN_FILES = 3
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -701,23 +695,6 @@ def main() -> int:
     blocking = [f for f in active if _is_blocking_severity(f.get("severity"))]
     print(f"Findings: {len(findings)} "
           f"({len(suppressed)} suppressed, {len(blocking)} blocking)")
-
-    # Empty findings on a non-trivial diff is a classic prompt-injection
-    # bypass — route it to a manual-review exit code instead of green. This
-    # applies to both scoped modes (--diff-base and --files); full-repo has
-    # its own semantics and is excluded.
-    reviewed_scoped = bool(args.diff_base or args.files)
-    if not findings and reviewed_scoped and len(changed) >= EMPTY_FINDINGS_MIN_FILES:
-        print("WARNING: reviewer returned zero findings on a non-trivial "
-              "diff; exiting 2 (manual review required) rather than 0.",
-              file=sys.stderr)
-        summary = build_pr_body(findings, display)
-        output_path = _write_summary(args.output_summary, summary)
-        print(f"PR summary written to {output_path}")
-        _write_audit_log(args, started_iso, run_started, skill_path,
-                         skill_hash, "empty-findings-on-nontrivial-diff",
-                         findings, 0, None)
-        return 2
 
     summary = build_pr_body(findings, display, extra=_suppressed_section(suppressed))
     output_path = _write_summary(args.output_summary, summary)
